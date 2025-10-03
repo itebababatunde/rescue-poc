@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 @dataclass
 class Event:
     """Event data structure for logging agent actions"""
-    type: str  # "Traversal", "LifeFound", "Cleared"
+    type: str  # "Traversal", "Searched"
     agent: str
     pos: Tuple[int, int]
     tick: int
@@ -32,19 +32,10 @@ class GlobalMap:
         for x in range(self.size):
             for y in range(self.size):
                 self.grid[(x, y)] = {
-                    'collapsed': False,
+                    'searched': False,
                     'visited_by': set(),
-                    'life_found': False,
-                    'cleared': False
+                    'occupied_by': None  # Track which robot is currently in this cell
                 }
-        
-        # Seeded map content (scaled to grid size)
-        self.collapsed_cells = self._generate_collapsed_cells()
-        self.victims = self._generate_victims()
-        
-        # Mark collapsed cells in grid
-        for pos in self.collapsed_cells:
-            self.grid[pos]['collapsed'] = True
         
         # Global flags
         self.perimeter_surveyed = False
@@ -54,33 +45,10 @@ class GlobalMap:
         # Event logging
         self.event_log: List[Event] = []
         self.tick = 0
+        
+        # Robot positions for collision avoidance
+        self.robot_positions = {}
     
-    def _generate_collapsed_cells(self) -> set:
-        """Generate collapsed cells based on grid size"""
-        # Scale the number of collapsed cells based on grid size
-        # For 10x10: 4 cells, scale proportionally
-        num_collapsed = max(2, (self.size * self.size) // 25)  # ~4 for 10x10
-        
-        collapsed = set()
-        import random
-        random.seed(42)  # Deterministic for testing
-        
-        # Generate random collapsed cells
-        while len(collapsed) < num_collapsed:
-            x = random.randint(1, self.size - 2)  # Avoid edges
-            y = random.randint(1, self.size - 2)
-            collapsed.add((x, y))
-        
-        return collapsed
-    
-    def _generate_victims(self) -> set:
-        """Generate victims as subset of collapsed cells"""
-        # About half of collapsed cells have victims
-        collapsed_list = list(self.collapsed_cells)
-        import random
-        random.seed(42)
-        num_victims = max(1, len(collapsed_list) // 2)
-        return set(random.sample(collapsed_list, num_victims))
     
     def is_valid_pos(self, pos: Tuple[int, int]) -> bool:
         """Check if position is within grid bounds"""
@@ -93,36 +61,59 @@ class GlobalMap:
             self.grid[pos]['visited_by'].add(agent_id)
             event = Event("Traversal", agent_id, pos, self.tick)
             self.event_log.append(event)
+            
+            # Clear previous position
+            if agent_id in self.robot_positions:
+                old_pos = self.robot_positions[agent_id]
+                if self.is_valid_pos(old_pos):
+                    self.grid[old_pos]['occupied_by'] = None
+            
+            # Update robot position tracking
+            self.robot_positions[agent_id] = pos
+            self.grid[pos]['occupied_by'] = agent_id
     
-    def mark_life_found(self, agent_id: str, pos: Tuple[int, int]):
-        """Mark victim found at position"""
+    def mark_searched(self, agent_id: str, pos: Tuple[int, int]):
+        """Mark cell as searched by agent"""
         if self.is_valid_pos(pos):
-            self.grid[pos]['life_found'] = True
-            event = Event("LifeFound", agent_id, pos, self.tick)
+            self.grid[pos]['searched'] = True
+            event = Event("Searched", agent_id, pos, self.tick)
             self.event_log.append(event)
     
-    def mark_cleared(self, agent_id: str, pos: Tuple[int, int]):
-        """Mark collapsed cell as cleared (no victim)"""
-        if self.is_valid_pos(pos):
-            self.grid[pos]['cleared'] = True
-            event = Event("Cleared", agent_id, pos, self.tick)
-            self.event_log.append(event)
-    
-    def get_unresolved_collapsed_cells(self) -> Set[Tuple[int, int]]:
-        """Get collapsed cells that haven't been searched yet"""
-        unresolved = set()
-        for pos in self.collapsed_cells:
-            if not (self.grid[pos]['life_found'] or self.grid[pos]['cleared']):
-                unresolved.add(pos)
-        return unresolved
+    def get_unsearched_cells(self) -> Set[Tuple[int, int]]:
+        """Get cells that haven't been searched yet"""
+        unsearched = set()
+        for x in range(self.size):
+            for y in range(self.size):
+                pos = (x, y)
+                if not self.grid[pos]['searched']:
+                    unsearched.add(pos)
+        return unsearched
     
     def get_coverage_percent(self) -> float:
-        """Calculate percentage of unique cells visited by any agent"""
-        visited_count = 0
+        """Calculate percentage of cells that have been searched"""
+        searched_count = 0
         for pos in self.grid:
-            if len(self.grid[pos]['visited_by']) > 0:
-                visited_count += 1
-        return (visited_count / (self.size * self.size)) * 100
+            if self.grid[pos]['searched']:
+                searched_count += 1
+        return (searched_count / (self.size * self.size)) * 100
+    
+    def is_position_occupied(self, pos: Tuple[int, int], exclude_agent: str = None) -> bool:
+        """Check if a position is currently occupied by another robot"""
+        if not self.is_valid_pos(pos):
+            return True  # Out of bounds positions are considered occupied
+        
+        occupied_by = self.grid[pos]['occupied_by']
+        return occupied_by is not None and occupied_by != exclude_agent
+    
+    def get_adjacent_cells(self, pos: Tuple[int, int]) -> List[Tuple[int, int]]:
+        """Get valid adjacent cells (4-directional)"""
+        x, y = pos
+        adjacent = []
+        for dx, dy in [(0, 1), (1, 0), (0, -1), (-1, 0)]:
+            new_pos = (x + dx, y + dy)
+            if self.is_valid_pos(new_pos):
+                adjacent.append(new_pos)
+        return adjacent
 
 
 class Agent:
@@ -227,6 +218,15 @@ class Drone(Agent):
             if not global_map.initial_map_completed:
                 global_map.initial_map_completed = True
                 print(f"Tick {global_map.tick}: Drone completed systematic grid mapping!")
+                
+                # Clear drone's position so dogs can search all cells
+                if self.id in global_map.robot_positions:
+                    drone_pos = global_map.robot_positions[self.id]
+                    if global_map.is_valid_pos(drone_pos):
+                        global_map.grid[drone_pos]['occupied_by'] = None
+                    # Remove drone from position tracking since it's no longer moving
+                    del global_map.robot_positions[self.id]
+                    print(f"Tick {global_map.tick}: Drone cleared position {drone_pos} for dog search")
             return False
         
         # Move to next position in lawnmower path
@@ -238,43 +238,79 @@ class Drone(Agent):
 
 
 class Dog(Agent):
-    """Dog robot agent with search and rescue capabilities"""
+    """Dog robot agent with collaborative search capabilities"""
     
-    def __init__(self, agent_id: str, start_pos: Tuple[int, int], preference_region: str):
+    def __init__(self, agent_id: str, start_pos: Tuple[int, int]):
         super().__init__(agent_id, start_pos)
-        self.preference_region = preference_region  # "upper_left" or "lower_right"
         self.current_target: Optional[Tuple[int, int]] = None
-        self.target_path: List[Tuple[int, int]] = []
+        self.path_to_target: List[Tuple[int, int]] = []
         self.path_index = 0
+        self.search_strategy = "nearest_first"  # Strategy for selecting next cell to search
+        self.failed_targets = set()  # Track targets we couldn't reach to avoid infinite loops
+        self.wait_counter = 0  # Counter for waiting when blocked
     
     def manhattan_distance(self, pos1: Tuple[int, int], pos2: Tuple[int, int]) -> int:
         """Calculate Manhattan distance between two positions"""
         return abs(pos1[0] - pos2[0]) + abs(pos1[1] - pos2[1])
     
-    def find_nearest_target(self, global_map: GlobalMap) -> Optional[Tuple[int, int]]:
-        """Find nearest unresolved collapsed cell based on preference"""
-        unresolved = global_map.get_unresolved_collapsed_cells()
-        if not unresolved:
+    def find_next_search_target(self, global_map: GlobalMap) -> Optional[Tuple[int, int]]:
+        """Find next unsearched cell to target, avoiding other robots and failed targets"""
+        unsearched = global_map.get_unsearched_cells()
+        if not unsearched:
             return None
         
-        # Apply preference filter
-        if self.preference_region == "upper_left":
-            # Prefer upper-left half (higher y values, lower x values)
-            preferred = [pos for pos in unresolved if pos[1] >= 5 or pos[0] <= 4]
-            if preferred:
-                unresolved = preferred
-        elif self.preference_region == "lower_right":
-            # Prefer lower-right half (lower y values, higher x values)
-            preferred = [pos for pos in unresolved if pos[1] <= 4 or pos[0] >= 5]
-            if preferred:
-                unresolved = preferred
+        # Filter out cells that are currently occupied by other robots or previously failed
+        available_cells = []
+        for pos in unsearched:
+            if (not global_map.is_position_occupied(pos, exclude_agent=self.id) and 
+                pos not in self.failed_targets):
+                available_cells.append(pos)
         
-        # Find nearest by Manhattan distance
-        nearest = min(unresolved, key=lambda pos: self.manhattan_distance(self.pos, pos))
-        return nearest
+        if not available_cells:
+            # If no available cells, clear failed targets and try again
+            if self.failed_targets:
+                print(f"Tick {global_map.tick}: {self.id} clearing failed targets to retry")
+                self.failed_targets.clear()
+                return self.find_next_search_target(global_map)
+            return None
+        
+        # Use nearest-first strategy
+        if self.search_strategy == "nearest_first":
+            nearest = min(available_cells, key=lambda pos: self.manhattan_distance(self.pos, pos))
+            return nearest
+        
+        return available_cells[0]  # Fallback
     
-    def generate_path_to_target(self, target: Tuple[int, int]) -> List[Tuple[int, int]]:
-        """Generate Manhattan path to target (horizontal first, then vertical)"""
+    def generate_safe_path_to_target(self, target: Tuple[int, int], global_map: GlobalMap) -> List[Tuple[int, int]]:
+        """Generate path to target avoiding collision with other robots"""
+        # If target is occupied, return empty path
+        if global_map.is_position_occupied(target, exclude_agent=self.id):
+            return []
+        
+        # Try direct horizontal-then-vertical path first
+        path = self._try_horizontal_vertical_path(target, global_map)
+        if path and path[-1] == target:
+            return path
+        
+        # If direct path fails, try vertical-then-horizontal
+        path = self._try_vertical_horizontal_path(target, global_map)
+        if path and path[-1] == target:
+            return path
+        
+        # If both fail, try to get as close as possible with one step
+        adjacent_cells = global_map.get_adjacent_cells(self.pos)
+        for next_pos in adjacent_cells:
+            if not global_map.is_position_occupied(next_pos, exclude_agent=self.id):
+                # Move one step closer to target
+                if (abs(next_pos[0] - target[0]) + abs(next_pos[1] - target[1]) < 
+                    abs(self.pos[0] - target[0]) + abs(self.pos[1] - target[1])):
+                    return [next_pos]
+        
+        # If completely blocked, return empty path
+        return []
+    
+    def _try_horizontal_vertical_path(self, target: Tuple[int, int], global_map: GlobalMap) -> List[Tuple[int, int]]:
+        """Try horizontal-first then vertical path"""
         path = []
         current_x, current_y = self.pos
         target_x, target_y = target
@@ -282,71 +318,135 @@ class Dog(Agent):
         # Move horizontally first
         if current_x < target_x:
             for x in range(current_x + 1, target_x + 1):
-                path.append((x, current_y))
+                next_pos = (x, current_y)
+                if global_map.is_position_occupied(next_pos, exclude_agent=self.id):
+                    return path  # Return partial path if blocked
+                path.append(next_pos)
         elif current_x > target_x:
             for x in range(current_x - 1, target_x - 1, -1):
-                path.append((x, current_y))
+                next_pos = (x, current_y)
+                if global_map.is_position_occupied(next_pos, exclude_agent=self.id):
+                    return path  # Return partial path if blocked
+                path.append(next_pos)
         
-        # Then move vertically
-        current_y = path[-1][1] if path else current_y
+        # Move vertically from current horizontal position
+        current_x = target_x  # We've moved horizontally
         if current_y < target_y:
             for y in range(current_y + 1, target_y + 1):
-                path.append((target_x, y))
+                next_pos = (current_x, y)
+                if global_map.is_position_occupied(next_pos, exclude_agent=self.id):
+                    return path  # Return partial path if blocked
+                path.append(next_pos)
         elif current_y > target_y:
             for y in range(current_y - 1, target_y - 1, -1):
-                path.append((target_x, y))
+                next_pos = (current_x, y)
+                if global_map.is_position_occupied(next_pos, exclude_agent=self.id):
+                    return path  # Return partial path if blocked
+                path.append(next_pos)
+        
+        return path
+    
+    def _try_vertical_horizontal_path(self, target: Tuple[int, int], global_map: GlobalMap) -> List[Tuple[int, int]]:
+        """Try vertical-first then horizontal path"""
+        path = []
+        current_x, current_y = self.pos
+        target_x, target_y = target
+        
+        # Move vertically first
+        if current_y < target_y:
+            for y in range(current_y + 1, target_y + 1):
+                next_pos = (current_x, y)
+                if global_map.is_position_occupied(next_pos, exclude_agent=self.id):
+                    return path  # Return partial path if blocked
+                path.append(next_pos)
+        elif current_y > target_y:
+            for y in range(current_y - 1, target_y - 1, -1):
+                next_pos = (current_x, y)
+                if global_map.is_position_occupied(next_pos, exclude_agent=self.id):
+                    return path  # Return partial path if blocked
+                path.append(next_pos)
+        
+        # Move horizontally from current vertical position
+        current_y = target_y  # We've moved vertically
+        if current_x < target_x:
+            for x in range(current_x + 1, target_x + 1):
+                next_pos = (x, current_y)
+                if global_map.is_position_occupied(next_pos, exclude_agent=self.id):
+                    return path  # Return partial path if blocked
+                path.append(next_pos)
+        elif current_x > target_x:
+            for x in range(current_x - 1, target_x - 1, -1):
+                next_pos = (x, current_y)
+                if global_map.is_position_occupied(next_pos, exclude_agent=self.id):
+                    return path  # Return partial path if blocked
+                path.append(next_pos)
         
         return path
     
     def step(self, global_map: GlobalMap) -> bool:
-        """Execute one step of dog search behavior. Returns True if still active."""
-        # Don't move until drone completes both perimeter survey and grid mapping
+        """Execute one step of collaborative search behavior. Returns True if still active."""
+        # Don't move until drone completes initial mapping
         if not global_map.initial_map_completed:
             return True
         
-        # If no current target or target completed, find new target
-        if self.current_target is None or self.path_index >= len(self.target_path):
-            self.current_target = self.find_nearest_target(global_map)
+        # Check if current cell needs to be searched
+        if not global_map.grid[self.pos]['searched']:
+            global_map.mark_searched(self.id, self.pos)
+            print(f"Tick {global_map.tick}: {self.id} searched cell {self.pos}")
+        
+        # If we're waiting due to blocking, decrement wait counter
+        if self.wait_counter > 0:
+            self.wait_counter -= 1
+            print(f"Tick {global_map.tick}: {self.id} waiting... ({self.wait_counter} ticks remaining)")
+            return True
+        
+        # If no current target or path is blocked/completed, find new target
+        if (self.current_target is None or 
+            self.path_index >= len(self.path_to_target) or
+            global_map.grid[self.current_target]['searched']):
+            
+            self.current_target = self.find_next_search_target(global_map)
             if self.current_target is None:
-                # No more targets - dog is done
+                # No more unsearched cells - robot is done
+                print(f"Tick {global_map.tick}: {self.id} completed search - no more targets")
                 return False
             
-            # Generate path to new target
-            self.target_path = self.generate_path_to_target(self.current_target)
+            # Generate safe path to new target
+            self.path_to_target = self.generate_safe_path_to_target(self.current_target, global_map)
             self.path_index = 0
             
-            if not self.target_path:
-                # Already at target
-                self._handle_target_arrival(global_map)
+            if not self.path_to_target:
+                # Can't reach target - mark as failed and wait
+                print(f"Tick {global_map.tick}: {self.id} cannot reach target {self.current_target}, marking as failed")
+                self.failed_targets.add(self.current_target)
                 self.current_target = None
+                self.wait_counter = 3  # Wait 3 ticks before trying again
                 return True
         
-        # Move one step along path
-        if self.path_index < len(self.target_path):
-            next_pos = self.target_path[self.path_index]
+        # Move one step along path if possible
+        if self.path_index < len(self.path_to_target):
+            next_pos = self.path_to_target[self.path_index]
+            
+            # Double-check that next position is not occupied (real-time collision avoidance)
+            if global_map.is_position_occupied(next_pos, exclude_agent=self.id):
+                # Path is blocked, wait a bit then replan
+                print(f"Tick {global_map.tick}: {self.id} path blocked at {next_pos}, waiting...")
+                self.wait_counter = 2  # Wait 2 ticks
+                self.current_target = None  # Force replanning
+                return True
+            
+            # Move to next position
             self.move_to(next_pos, global_map)
             self.path_index += 1
             
             # Check if reached target
             if next_pos == self.current_target:
-                self._handle_target_arrival(global_map)
+                global_map.mark_searched(self.id, self.current_target)
+                print(f"Tick {global_map.tick}: {self.id} searched target cell {self.current_target}")
                 self.current_target = None
         
         return True
     
-    def _handle_target_arrival(self, global_map: GlobalMap):
-        """Handle arrival at target collapsed cell"""
-        # Check if cell was already processed by another dog
-        if global_map.grid[self.current_target]['life_found'] or global_map.grid[self.current_target]['cleared']:
-            print(f"Tick {global_map.tick}: {self.id} arrived at {self.current_target} but it was already processed")
-            return
-            
-        if self.current_target in global_map.victims:
-            global_map.mark_life_found(self.id, self.current_target)
-            print(f"Tick {global_map.tick}: {self.id} found life at {self.current_target}!")
-        else:
-            global_map.mark_cleared(self.id, self.current_target)
-            print(f"Tick {global_map.tick}: {self.id} cleared {self.current_target}")
 
 
 class ResQoUnitySimulation:
@@ -361,17 +461,59 @@ class ResQoUnitySimulation:
         # Initialize components
         self.global_map = GlobalMap(grid_size)
         self.drone = Drone(grid_size)
-        self.dog1 = Dog("dog_1", (0, grid_size - 1), "upper_left")
-        self.dog2 = Dog("dog_2", (grid_size - 1, 0), "lower_right")
-        self.agents = [self.drone, self.dog1, self.dog2]
         
-        # Track if dogs have started moving
-        self.dogs_started = False
+        # Dogs will be placed randomly after drone completes mapping
+        self.dog1 = None
+        self.dog2 = None
+        self.agents = [self.drone]
+        
+        # Track if dogs have been deployed
+        self.dogs_deployed = False
+        
+        # Store start positions for visualization
+        self.dog_start_positions = {}
         
         # Animation setup
         if not headless:
             self.fig, self.ax = plt.subplots(figsize=(12, 10))
             self.setup_plot()
+    
+    def _deploy_dogs_randomly(self):
+        """Deploy dogs to random positions after drone completes mapping"""
+        import random
+        
+        # Get all valid positions
+        all_positions = [(x, y) for x in range(self.grid_size) for y in range(self.grid_size)]
+        
+        # Remove drone's current position
+        if self.drone.pos in all_positions:
+            all_positions.remove(self.drone.pos)
+        
+        # Randomly select 2 different positions for the dogs
+        if len(all_positions) >= 2:
+            selected_positions = random.sample(all_positions, 2)
+            
+            # Create and deploy dogs
+            self.dog1 = Dog("dog_1", selected_positions[0])
+            self.dog2 = Dog("dog_2", selected_positions[1])
+            
+            # Store start positions for visualization
+            self.dog_start_positions["dog_1"] = selected_positions[0]
+            self.dog_start_positions["dog_2"] = selected_positions[1]
+            
+            # Add to agents list
+            self.agents = [self.drone, self.dog1, self.dog2]
+            
+            print(f"Tick {self.global_map.tick}: Dog-1 deployed to {selected_positions[0]}")
+            print(f"Tick {self.global_map.tick}: Dog-2 deployed to {selected_positions[1]}")
+            
+            # Mark initial positions in global map
+            self.global_map.mark_traversal(self.dog1.id, self.dog1.pos)
+            self.global_map.mark_traversal(self.dog2.id, self.dog2.pos)
+            
+            self.dogs_deployed = True
+        else:
+            print(f"Error: Not enough space to deploy dogs!")
     
     def setup_plot(self):
         """Initialize matplotlib plot elements"""
@@ -395,25 +537,21 @@ class ResQoUnitySimulation:
         
         # Initialize plot elements (will be updated in animation)
         self.drone_trail_plot, = self.ax.plot([], [], 'b-', alpha=0.3, linewidth=1, label='Drone trail')
-        self.dog1_trail_plot, = self.ax.plot([], [], 'r-', alpha=0.3, linewidth=1, label='Dog-1 trail')
-        self.dog2_trail_plot, = self.ax.plot([], [], 'orange', alpha=0.3, linewidth=1, label='Dog-2 trail')
+        self.dog1_trail_plot, = self.ax.plot([], [], color='red', alpha=0.7, linewidth=3, label='Dog-1 trail')
+        self.dog2_trail_plot, = self.ax.plot([], [], color='purple', alpha=0.7, linewidth=3, label='Dog-2 trail')
         
         self.drone_pos_plot, = self.ax.plot([], [], 'bs', markersize=8, label='Drone')
         self.dog1_pos_plot, = self.ax.plot([], [], 'rs', markersize=10, label='Dog-1')
-        self.dog2_pos_plot, = self.ax.plot([], [], 'o', color='orange', markersize=10, markeredgecolor='black', markeredgewidth=1, label='Dog-2')
+        self.dog2_pos_plot, = self.ax.plot([], [], 'o', color='purple', markersize=10, markeredgecolor='black', markeredgewidth=1, label='Dog-2')
         
-        # Collapsed cells (purple hollow squares)
-        collapsed_x = [pos[0] for pos in self.global_map.collapsed_cells]
-        collapsed_y = [pos[1] for pos in self.global_map.collapsed_cells]
-        self.collapsed_plot, = self.ax.plot(collapsed_x, collapsed_y, 'ms', 
-                                          markersize=12, fillstyle='none', 
-                                          markeredgewidth=2, label='Collapsed cells')
+        # Start position markers (will be updated after deployment)
+        self.start_markers_plot, = self.ax.plot([], [], 'k^', markersize=12, label='Start positions')
         
-        # Life found markers (green stars) - will be updated
-        self.life_found_plot, = self.ax.plot([], [], 'g*', markersize=15, label='Life found')
+        # End position markers (will be updated when simulation completes)
+        self.end_markers_plot, = self.ax.plot([], [], 'kv', markersize=12, label='End positions')
         
-        # Cleared markers (gray dots) - will be updated
-        self.cleared_plot, = self.ax.plot([], [], 'ko', markersize=8, alpha=0.5, label='Cleared')
+        # Searched markers (green dots) - will be updated
+        self.searched_plot, = self.ax.plot([], [], 'go', markersize=6, alpha=0.7, label='Searched')
         
         # Legend
         self.ax.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
@@ -426,32 +564,40 @@ class ResQoUnitySimulation:
             return "Phase 1a: Perimeter survey..."
         elif not self.global_map.initial_map_completed:
             return "Phase 1b: Grid mapping..."
+        elif not self.dogs_deployed:
+            return "Phase 2a: Deploying search robots..."
+        elif self.is_simulation_complete():
+            return "✅ COMPLETE: All cells searched!"
         else:
-            return "Phase 2: Ground search..."
+            return "Phase 2b: Collaborative search..."
     
     def get_metrics_text(self) -> str:
         """Get current metrics for display"""
-        coverage = self.global_map.get_coverage_percent()
-        collapsed_remaining = len(self.global_map.get_unresolved_collapsed_cells())
-        life_found = sum(1 for event in self.global_map.event_log if event.type == "LifeFound")
+        search_coverage = self.global_map.get_coverage_percent()
+        unsearched_remaining = len(self.global_map.get_unsearched_cells())
+        searched_count = sum(1 for event in self.global_map.event_log if event.type == "Searched")
         
-        return f"Grid: {self.grid_size}×{self.grid_size} | Coverage: {coverage:.1f}% | Collapsed remaining: {collapsed_remaining} | Life found: {life_found}"
+        return f"Grid: {self.grid_size}×{self.grid_size} | Search Coverage: {search_coverage:.1f}% | Unsearched: {unsearched_remaining} | Searched: {searched_count}"
     
     def update_animation(self, frame):
         """Animation update function called by matplotlib"""
         # Check if simulation is complete before stepping
-        if self.is_simulation_complete():
-            if hasattr(self, 'anim') and self.anim.event_source:
-                self.anim.event_source.stop()
-            return []
+        simulation_complete = self.is_simulation_complete()
+        if simulation_complete and not hasattr(self, '_final_frame_rendered'):
+            # Mark that we've rendered the final frame to keep it visible
+            self._final_frame_rendered = True
+            print("Simulation complete! Final visualization will remain visible.")
+            print("Close the window to exit.")
         
-        # Execute simulation steps
-        for _ in range(self.speed):
-            still_running = self.step_simulation()
-            if not still_running:
-                if hasattr(self, 'anim') and self.anim.event_source:
-                    self.anim.event_source.stop()
-                return []
+        if simulation_complete and hasattr(self, '_final_frame_rendered'):
+            # Keep showing the final state, don't execute more steps
+            pass
+        elif not simulation_complete:
+            # Execute simulation steps
+            for _ in range(self.speed):
+                still_running = self.step_simulation()
+                if not still_running:
+                    break
         
         if self.headless:
             return []
@@ -464,8 +610,8 @@ class ResQoUnitySimulation:
             self.drone_trail_plot.set_data(drone_x, drone_y)
             self.drone_pos_plot.set_data([self.drone.pos[0]], [self.drone.pos[1]])
         
-        # Dog trails and positions - only show after initial mapping is complete
-        if self.global_map.initial_map_completed:
+        # Dog trails and positions - only show after dogs are deployed
+        if self.dogs_deployed and self.dog1 and self.dog2:
             if self.dog1.trail:
                 dog1_x = [pos[0] for pos in self.dog1.trail]
                 dog1_y = [pos[1] for pos in self.dog1.trail]
@@ -484,33 +630,35 @@ class ResQoUnitySimulation:
                 # Show dog position even if no trail yet (just deployed)
                 self.dog2_pos_plot.set_data([self.dog2.pos[0]], [self.dog2.pos[1]])
         else:
-            # Hide dogs until mapping is complete
+            # Hide dogs until they are deployed
             self.dog1_pos_plot.set_data([], [])
             self.dog2_pos_plot.set_data([], [])
             self.dog1_trail_plot.set_data([], [])
             self.dog2_trail_plot.set_data([], [])
         
-        # Life found markers
-        life_found_positions = []
-        for pos in self.global_map.collapsed_cells:
-            if self.global_map.grid[pos]['life_found']:
-                life_found_positions.append(pos)
+        # Searched markers
+        searched_positions = []
+        for pos in self.global_map.grid:
+            if self.global_map.grid[pos]['searched']:
+                searched_positions.append(pos)
         
-        if life_found_positions:
-            life_x = [pos[0] for pos in life_found_positions]
-            life_y = [pos[1] for pos in life_found_positions]
-            self.life_found_plot.set_data(life_x, life_y)
+        if searched_positions:
+            searched_x = [pos[0] for pos in searched_positions]
+            searched_y = [pos[1] for pos in searched_positions]
+            self.searched_plot.set_data(searched_x, searched_y)
         
-        # Cleared markers
-        cleared_positions = []
-        for pos in self.global_map.collapsed_cells:
-            if self.global_map.grid[pos]['cleared']:
-                cleared_positions.append(pos)
+        # Start position markers
+        if self.dog_start_positions:
+            start_x = [pos[0] for pos in self.dog_start_positions.values()]
+            start_y = [pos[1] for pos in self.dog_start_positions.values()]
+            self.start_markers_plot.set_data(start_x, start_y)
         
-        if cleared_positions:
-            cleared_x = [pos[0] for pos in cleared_positions]
-            cleared_y = [pos[1] for pos in cleared_positions]
-            self.cleared_plot.set_data(cleared_x, cleared_y)
+        # End position markers (show when simulation is complete)
+        if simulation_complete and self.dogs_deployed and self.dog1 and self.dog2:
+            end_positions = [self.dog1.pos, self.dog2.pos]
+            end_x = [pos[0] for pos in end_positions]
+            end_y = [pos[1] for pos in end_positions]
+            self.end_markers_plot.set_data(end_x, end_y)
         
         # Update title and subtitle
         phase_label = self.get_phase_label()
@@ -519,23 +667,18 @@ class ResQoUnitySimulation:
         
         return [self.drone_trail_plot, self.dog1_trail_plot, self.dog2_trail_plot,
                 self.drone_pos_plot, self.dog1_pos_plot, self.dog2_pos_plot,
-                self.life_found_plot, self.cleared_plot]
+                self.searched_plot, self.start_markers_plot, self.end_markers_plot]
     
     def step_simulation(self):
         """Execute one simulation step"""
         self.global_map.tick += 1
         
-        # Check if dogs should start moving (first time initial mapping completes)
-        if self.global_map.initial_map_completed and not self.dogs_started:
-            self.dogs_started = True
-            print(f"Tick {self.global_map.tick}: Initial mapping complete! Deploying dogs to starting positions...")
-            print(f"Tick {self.global_map.tick}: Dog-1 deployed to {self.dog1.pos}")
-            print(f"Tick {self.global_map.tick}: Dog-2 deployed to {self.dog2.pos}")
-            print(f"Tick {self.global_map.tick}: Dogs starting ground search...")
-            
-            # Mark dog starting positions as traversed when they are deployed
-            self.global_map.mark_traversal(self.dog1.id, self.dog1.pos)
-            self.global_map.mark_traversal(self.dog2.id, self.dog2.pos)
+        # Deploy dogs randomly after initial mapping completes
+        if self.global_map.initial_map_completed and not self.dogs_deployed:
+            print(f"Tick {self.global_map.tick}: Initial mapping complete! Deploying search robots...")
+            self._deploy_dogs_randomly()
+            if self.dogs_deployed:
+                print(f"Tick {self.global_map.tick}: Search robots starting collaborative search...")
         
         # Step all active agents
         for agent in self.agents:
@@ -554,7 +697,8 @@ class ResQoUnitySimulation:
     def is_simulation_complete(self) -> bool:
         """Check if all objectives are complete"""
         return (self.global_map.initial_map_completed and 
-                len(self.global_map.get_unresolved_collapsed_cells()) == 0)
+                self.dogs_deployed and
+                len(self.global_map.get_unsearched_cells()) == 0)
     
     def print_final_summary(self):
         """Print final simulation results"""
@@ -563,25 +707,32 @@ class ResQoUnitySimulation:
         print("="*50)
         
         # Calculate final metrics
-        coverage_pct = self.global_map.get_coverage_percent()
-        life_found_count = sum(1 for event in self.global_map.event_log if event.type == "LifeFound")
-        cleared_count = sum(1 for event in self.global_map.event_log if event.type == "Cleared")
+        search_coverage_pct = self.global_map.get_coverage_percent()
+        searched_count = sum(1 for event in self.global_map.event_log if event.type == "Searched")
         total_traversal_events = sum(1 for event in self.global_map.event_log if event.type == "Traversal")
+        total_cells = self.grid_size * self.grid_size
         
-        print(f"Coverage: {coverage_pct:.1f}% ({int(coverage_pct)} unique cells visited)")
-        print(f"Life found: {life_found_count}")
-        print(f"Cleared: {cleared_count}")
+        print(f"Search Coverage: {search_coverage_pct:.1f}% ({searched_count}/{total_cells} cells searched)")
         print(f"Total traversal events: {total_traversal_events}")
         print(f"Total ticks: {self.global_map.tick}")
         print(f"Total events logged: {len(self.global_map.event_log)}")
         
         # Validation checks
         print("\nValidation:")
-        print(f"✓ Drone completed lawnmower sweep: {self.global_map.initial_map_completed}")
-        print(f"✓ All collapsed cells resolved: {len(self.global_map.get_unresolved_collapsed_cells()) == 0}")
-        print(f"✓ Expected life found (2): {life_found_count == 2}")
-        print(f"✓ Expected cleared (2): {cleared_count == 2}")
-        print(f"✓ Minimum traversal events (≥100): {total_traversal_events >= 100}")
+        print(f"✓ Drone completed initial mapping: {self.global_map.initial_map_completed}")
+        print(f"✓ Dogs deployed successfully: {self.dogs_deployed}")
+        print(f"✓ All cells searched: {len(self.global_map.get_unsearched_cells()) == 0}")
+        print(f"✓ Complete coverage achieved: {search_coverage_pct == 100.0}")
+        print(f"✓ Expected searched cells ({total_cells}): {searched_count == total_cells}")
+        
+        # Print robot trails summary
+        if self.dog1 and self.dog2:
+            print(f"\nRobot Trail Summary:")
+            print(f"Drone trail length: {len(self.drone.trail)}")
+            print(f"Dog-1 trail length: {len(self.dog1.trail)}")
+            print(f"Dog-2 trail length: {len(self.dog2.trail)}")
+            print(f"Dog-1 start: {self.dog_start_positions.get('dog_1', 'Unknown')}, end: {self.dog1.pos}")
+            print(f"Dog-2 start: {self.dog_start_positions.get('dog_2', 'Unknown')}, end: {self.dog2.pos}")
     
     def run(self):
         """Run the simulation"""
@@ -598,10 +749,9 @@ class ResQoUnitySimulation:
             # Mark initial positions as traversed (only drone initially)
             self.global_map.mark_traversal(self.drone.id, self.drone.pos)
             
-            # Dogs will only be marked and become visible after mapping completes
+            # Dogs will be deployed randomly after mapping completes
             print(f"Drone starting position: {self.drone.pos}")
-            print(f"Dog-1 will deploy to: {self.dog1.pos}")
-            print(f"Dog-2 will deploy to: {self.dog2.pos}")
+            print(f"Dogs will be deployed to random positions after mapping completes")
             
             # Start animation
             self.anim = animation.FuncAnimation(
@@ -651,3 +801,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
