@@ -48,6 +48,10 @@ class GlobalMap:
         
         # Robot positions for collision avoidance
         self.robot_positions = {}
+        
+        # Track search order and which agent searched each cell
+        self.search_order = {}  # pos -> (order_number, agent_id)
+        self.search_counters = {}  # agent_id -> counter
     
     
     def is_valid_pos(self, pos: Tuple[int, int]) -> bool:
@@ -78,6 +82,16 @@ class GlobalMap:
             self.grid[pos]['searched'] = True
             event = Event("Searched", agent_id, pos, self.tick)
             self.event_log.append(event)
+            
+            # Track search order per agent for visualization
+            if pos not in self.search_order:
+                # Initialize counter for this agent if not exists
+                if agent_id not in self.search_counters:
+                    self.search_counters[agent_id] = 0
+                
+                # Increment counter for this specific agent
+                self.search_counters[agent_id] += 1
+                self.search_order[pos] = (self.search_counters[agent_id], agent_id)
     
     def get_unsearched_cells(self) -> Set[Tuple[int, int]]:
         """Get cells that haven't been searched yet"""
@@ -553,10 +567,41 @@ class ResQoUnitySimulation:
         # Searched markers (green dots) - will be updated
         self.searched_plot, = self.ax.plot([], [], 'go', markersize=6, alpha=0.7, label='Searched')
         
+        # Text annotations for search order - will be updated
+        self.search_order_texts = []
+        
         # Legend
         self.ax.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
         
         plt.tight_layout()
+    
+    def _update_search_order_annotations(self):
+        """Update text annotations showing search order"""
+        # Clear existing text annotations
+        for text in self.search_order_texts:
+            text.remove()
+        self.search_order_texts.clear()
+        
+        # Add new text annotations for searched cells
+        if self.global_map.search_order:
+            for pos, (order_num, agent_id) in self.global_map.search_order.items():
+                x, y = pos
+                
+                # Choose color based on which agent searched the cell
+                if agent_id == 'dog_1':
+                    color = 'red'
+                elif agent_id == 'dog_2':
+                    color = 'purple'
+                else:
+                    color = 'blue'  # fallback for drone (shouldn't happen)
+                
+                # Add text annotation slightly offset from the cell center
+                text = self.ax.text(x + 0.25, y + 0.25, str(order_num), 
+                                   fontsize=10, fontweight='bold', 
+                                   color=color, ha='center', va='center',
+                                   bbox=dict(boxstyle='round,pad=0.3', 
+                                           facecolor='white', alpha=0.9, edgecolor=color, linewidth=2))
+                self.search_order_texts.append(text)
     
     def get_phase_label(self) -> str:
         """Get current phase label"""
@@ -647,6 +692,9 @@ class ResQoUnitySimulation:
             searched_y = [pos[1] for pos in searched_positions]
             self.searched_plot.set_data(searched_x, searched_y)
         
+        # Update search order text annotations
+        self._update_search_order_annotations()
+        
         # Start position markers
         if self.dog_start_positions:
             start_x = [pos[0] for pos in self.dog_start_positions.values()]
@@ -665,9 +713,8 @@ class ResQoUnitySimulation:
         metrics_text = self.get_metrics_text()
         self.ax.set_title(f"{phase_label}\n{metrics_text}", fontsize=12)
         
-        return [self.drone_trail_plot, self.dog1_trail_plot, self.dog2_trail_plot,
-                self.drone_pos_plot, self.dog1_pos_plot, self.dog2_pos_plot,
-                self.searched_plot, self.start_markers_plot, self.end_markers_plot]
+        # Since we're not using blitting, we don't need to return specific elements
+        return []
     
     def step_simulation(self):
         """Execute one simulation step"""
@@ -753,10 +800,10 @@ class ResQoUnitySimulation:
             print(f"Drone starting position: {self.drone.pos}")
             print(f"Dogs will be deployed to random positions after mapping completes")
             
-            # Start animation
+            # Start animation (disable blitting for text annotations to work)
             self.anim = animation.FuncAnimation(
                 self.fig, self.update_animation, 
-                interval=1000//self.fps, blit=True, cache_frame_data=False,
+                interval=1000//self.fps, blit=False, cache_frame_data=False,
                 repeat=False
             )
             
